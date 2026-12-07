@@ -4,11 +4,19 @@ require_relative 'phonemizer/version'
 require 'open3'
 require 'etc'
 
-# A minimal wrap of espeak-ng for simple uses (calls espeak CLI directly).
+# A minimal wrap of espeak-ng for simple uses (calls the espeak-ng CLI
+# directly). Its in-process twin, the phonemizer_ffi gem, has the same API.
 #
 #   apt install espeak-ng        # or brew install espeak-ng
 #
-# Backend contract (verified against espeak-ng):
+# Text is UTF-8: input strings are read as UTF-8 whatever the locale (see
+# #utf8) and espeak-ng's output is read as UTF-8 too.
+#
+# Thread safety: every access to the transcription cache goes through
+# CACHE_LOCK, so Phonemizer may be called from several threads. espeak-ng
+# calls are separate processes and run in parallel (+workers+ per batch).
+#
+# Backend contract (verified against espeak-ng 1.52):
 #   espeak-ng -q --ipa -v <lang> --stdin
 #   espeak-ng merges ALL of stdin into one text and prints the IPA with
 #   words space-separated on one line, in input order. Newlines do NOT
@@ -33,15 +41,36 @@ module Phonemizer
   # halves separately and drops liaison consonants (oʒuʁdɥi -> oʒuʁ + yi).
   PUNCT = /([[:punct:]&&[^'’‘]]+)/
 
+  LANGUAGE_SWITCH_MODES = %i[remove keep].freeze
+
+  # Separator asked of espeak-ng by #espeak_raw for a phone_sep longer than
+  # one byte, then substituted: it never occurs in IPA output.
+  SEP_CHAR = "\x01"
+
   # Raised when espeak-ng is missing or fails. Subclasses RuntimeError so
   # existing `rescue RuntimeError` callers keep working.
   class Error < RuntimeError; end
 
-  @cache = {}
+  # Transcription cache keyed on [piece, language, separator mode] -> raw
+  # IPA, as in phonemizer_ffi. Only the espeak-ng call is cached: the
+  # formatting (stress stripping, separators, language tags) is cheap and
+  # redone on each call, so calls that differ only in formatting options
+  # share entries.
+  #
+  # Bounded: it never holds more than MAX_CACHE_SIZE entries. When a batch
+  # would overflow it, it is wiped wholesale first. A batch's results come
+  # from a batch-local map, never re-read from the cache, so an eviction can
+  # never blank out a batch's output.
+  #
+  # Only ever accessed with CACHE_LOCK held.
+  IPA_CACHE = {} # rubocop:disable Style/MutableConstant
+  MAX_CACHE_SIZE = 50_000
+  CACHE_LOCK = Mutex.new
 
   # ---------------------------------------------------------------- public API
 
-  # Words: a String (one utterance) or Array of words.
+  # Words: a String (one utterance) or Array of words; nil and other objects
+  # are read through to_s.
   # Returns a String (or Array of Strings, matching the input shape).
   #
   # Options:
@@ -51,42 +80,146 @@ module Phonemizer
   #   strip_stress:    remove ˈ ˌ from output,     default true
   #   language_switch: :remove (default) or :keep
   #   workers:         espeak-ng calls in flight, default DEFAULT_WORKERS
+  #
+  # Raises ArgumentError for an empty language, an unknown language_switch,
+  # workers that are not a positive Integer, text that is not UTF-8 or holds
+  # a NUL byte; Phonemizer::Error when espeak-ng fails (e.g. unknown voice).
   def phonemize(words, language: DEFAULT_LANGUAGE, phone_sep: '',
                 word_sep: ' ', strip_stress: true, language_switch: :remove,
                 workers: DEFAULT_WORKERS)
+    validate_language_switch!(language_switch)
+    check_workers!(workers)
+    options = { language: voice(language), phone_sep: phone_sep.to_s, word_sep: word_sep.to_s,
+                strip_stress:, language_switch:, workers: }
+
     if words.is_a?(Array)
-      phonemize_batch(words, language:, phone_sep:, word_sep:,
-                             strip_stress:, language_switch:, workers:)
+      phonemize_batch(words, **options)
     else
-      phonemize_batch([words], language:, phone_sep:, word_sep:,
-                               strip_stress:, language_switch:, workers:).first
+      phonemize_batch([words], **options).first
     end
   end
 
-  # Clears the word -> phonemization cache. Useful between unrelated
+  # Clears the process-wide transcription cache. Useful between unrelated
   # batches (to free memory) or after an espeak-ng upgrade (stale entries).
+  # Returns nil.
   def clear_cache
-    @cache = {}
+    CACHE_LOCK.synchronize { IPA_CACHE.clear }
+    nil
   end
 
-  # ---------------------------------------------------------------- backend call
-
-  # One espeak-ng call. Returns the raw output string (may span several
-  # words or lines; the caller interprets it).
+  # Raw transcription of one utterance, as espeak-ng prints it: stress
+  # marks, liaison hyphens and language tags intact, surrounding whitespace
+  # stripped. espeak-ng prints each clause (text up to a comma, a period…)
+  # on its own line: the clauses are joined with a space, as
+  # phonemizer_ffi does. Bypasses the cache.
   #
-  # With a non-empty +phone_sep+, espeak-ng is called with a bare --sep:
-  # phones come back separated by single spaces and words by double spaces.
-  # The requested separator itself is never handed to espeak-ng (it would
-  # replace the phone spaces but leave single-space word boundaries, making
-  # the two indistinguishable); #stitch inserts it instead, which also allows
-  # multi-character separators.
+  # A phone_sep is passed to espeak-ng like --sep=<char>: a single-byte
+  # separator as is, a longer one through the SEP_CHAR sentinel, substituted
+  # afterwards. espeak-ng then separates phones with it and words with a
+  # space (as phonemizer_ffi does).
   def espeak_raw(text, language, phone_sep: nil)
-    args = ['espeak-ng', '-q', '--ipa', '-v', language]
-    args << '--sep' unless phone_sep.to_s.empty?
-    args << '--stdin'
+    sep = phone_sep.to_s
+    text = utf8(text)
+    language = voice(language)
 
-    # NB: text + "\n", not text << "\n" — << would mutate the caller's
-    # string, and pieces are hash keys in transcribe_all's ipa_map
+    raw = if sep.empty?
+            espeak(text, language)
+          elsif sep.bytesize == 1
+            espeak(text, language, "--sep=#{sep}")
+          else
+            espeak(text, language, "--sep=#{SEP_CHAR}").gsub(SEP_CHAR, sep)
+          end
+    raw.gsub(/ *\n */, ' ')
+  end
+
+  # ---------------------------------------------------------------- pipeline
+
+  # Phonemizes a whole batch: split punctuation out of every unique word,
+  # transcribe every unique clean piece once (cache-backed, +workers+
+  # espeak-ng processes in parallel), then stitch each word back together
+  # from a batch-local piece -> IPA map.
+  def phonemize_batch(words, language:, phone_sep:, word_sep:,
+                      strip_stress:, language_switch:, workers:)
+    words = words.map { |w| utf8(w) }
+    chunks_by_word = words.uniq.to_h { |w| [w, split_punctuation(w)] }
+    # Pieces are sent stripped: the whitespace around a piece (e.g. the
+    # space in "hello, world") is restored as word_sep by #stitch.
+    pieces = chunks_by_word.values.flatten.grep_v(PUNCT).map(&:strip).reject(&:empty?).uniq
+    ipa_map = transcribe_pieces(pieces, language, !phone_sep.empty?, workers:)
+
+    words.map do |w|
+      stitch(chunks_by_word[w], ipa_map, phone_sep:, word_sep:, strip_stress:,
+                                         language_switch:)
+    end
+  end
+
+  # pieces -> { piece => raw IPA }. Cache hits first, then one espeak-ng call
+  # per missing piece. The returned map is batch-local, so evicting the
+  # shared cache cannot lose anything this batch needs.
+  def transcribe_pieces(pieces, language, separated, workers:)
+    ipa_map = {}
+    pending = CACHE_LOCK.synchronize do
+      pieces.each_with_object([]) do |piece, todo|
+        key = [piece, language, separated]
+        IPA_CACHE.key?(key) ? ipa_map[piece] = IPA_CACHE[key] : todo << piece
+      end
+    end
+    return ipa_map if pending.empty?
+
+    fresh = transcribe_all(pending, language, separated, workers:)
+    CACHE_LOCK.synchronize do
+      IPA_CACHE.clear if IPA_CACHE.size + fresh.size > MAX_CACHE_SIZE
+      fresh.each do |piece, ipa|
+        IPA_CACHE[[piece, language, separated]] = ipa if IPA_CACHE.size < MAX_CACHE_SIZE
+      end
+    end
+    ipa_map.merge(fresh)
+  end
+
+  # One espeak-ng call per piece (per-line isolation), drained by up to
+  # +workers+ threads. In separator mode espeak-ng gets a bare --sep: phones
+  # come back separated by single spaces and words by double spaces (see
+  # #format_ipa). After a failed call the other threads stop at their
+  # current piece, and the first error is raised once all have ended,
+  # without a thread printing it on the way.
+  def transcribe_all(pieces, language, separated, workers:)
+    queue = Queue.new
+    pieces.each { |p| queue << p }
+    queue.close
+    flags = separated ? ['--sep'] : []
+
+    results = Array.new([workers, pieces.size].min) { {} }
+    threads = results.map do |result|
+      Thread.new do
+        Thread.current.report_on_exception = false
+        while (piece = queue.pop)
+          result[piece] = espeak(piece, language, *flags)
+        end
+      rescue StandardError
+        queue.clear
+        raise
+      end
+    end
+    wait_for(threads)
+    results.reduce({}, :merge!)
+  end
+
+  # Joins every thread, then raises the first error one of them raised.
+  def wait_for(threads)
+    failure = nil
+    threads.each do |thread|
+      thread.join
+    rescue StandardError => e
+      failure ||= e
+    end
+    raise failure if failure
+  end
+
+  # One espeak-ng call. Returns its output read as UTF-8 (whatever the
+  # locale), stripped.
+  def espeak(text, language, *flags)
+    args = ['espeak-ng', '-q', '--ipa', '-v', language, *flags, '--stdin']
+    # NB: text + "\n", not text << "\n" — << would mutate the caller's string
     out, err, status = begin
       Open3.capture3(*args, stdin_data: "#{text}\n")
     rescue Errno::ENOENT
@@ -94,92 +227,18 @@ module Phonemizer
                    '(apt install espeak-ng / brew install espeak-ng)'
     end
 
-    raise Error, "espeak-ng failed (#{status.exitstatus}): #{err.strip}" unless status.success?
-
-    warn "WARNING: espeak-ng returned no output for: #{text[0, 40].inspect}" \
-      if out.strip.empty? && !text.strip.empty?
-
-    out
-  end
-
-  # ---------------------------------------------------------------- pipeline
-
-  # Phonemizes a whole batch of words, fanning the espeak-ng calls out over
-  # +workers+ parallel processes. This is the fast path for large lexicons:
-  # prefer it over calling #phonemize in a loop (one fork+exec per word).
-  #
-  # @param words [Array<String>] the words (or short utterances) to phonemize
-  # @param language [String] espeak-ng voice, e.g. "fr" (default "en-us")
-  # @param phone_sep [String] inserted between phonemes, default ""
-  # @param word_sep [String] joins multiword utterances, default " "
-  # @param strip_stress [Boolean] remove espeak-ng stress marks (ˈ ˌ)
-  # @param language_switch [Symbol] :remove (default) or :keep language tags
-  # @param workers [Integer] espeak-ng processes kept in flight
-  # @return [Array<String>] one phonemization per input word, in order
-  def phonemize_batch(words, language:, phone_sep:, word_sep:,
-                      strip_stress:, language_switch:, workers: DEFAULT_WORKERS)
-    check_workers!(workers)
-    # Guard for nil: only copy when some element isn't already a String
-    words = words.map(&:to_s) unless words.all? { |w| w.is_a?(String) }
-    # Cache: word forms repeat constantly across a lexicon. Options are
-    # fixed for the whole call, so the key is a pure function of the word —
-    # memoize it to build each key array only once per unique word.
-    key_of = Hash.new do |h, w|
-      h[w] = [w, language, phone_sep, word_sep, strip_stress, language_switch]
-    end
-    todo = words.uniq.reject { |w| @cache.key?(key_of[w]) }
-
-    unless todo.empty?
-      # Punctuation handling: split utterances on punctuation, transcribe
-      # only the clean chunks, splice punctuation back by position
-      chunks = todo.map { |w| split_punctuation(w) }
-
-      # Pieces are sent stripped: the whitespace around a piece (e.g. the
-      # space in "hello, world") is restored as word_sep by #stitch.
-      clean_words = chunks.flatten.reject { |p| PUNCT.match?(p) }
-                          .map(&:strip).reject(&:empty?).uniq
-      ipa_map = transcribe_all(clean_words, language, phone_sep, workers:)
-
-      todo.each_with_index do |w, i|
-        @cache[key_of[w]] = stitch(chunks[i], ipa_map,
-                                   phone_sep:, word_sep:, strip_stress:,
-                                   language_switch:)
-      end
+    unless status.success?
+      raise Error, "espeak-ng failed (#{status.exitstatus}): #{String.new(err, encoding: Encoding::UTF_8).scrub.strip}"
     end
 
-    words.map { |w| @cache[key_of[w]] }
+    String.new(out, encoding: Encoding::UTF_8).strip
   end
 
-  def check_workers!(workers)
-    return if workers.is_a?(Integer) && workers.positive?
-
-    raise ArgumentError, "workers must be a positive Integer (got #{workers.inspect})"
-  end
-
-  # One espeak-ng call per piece (per-line isolation), drained by a
-  # machine-dependent pool of worker threads.
-  def transcribe_all(pieces, language, phone_sep, workers: DEFAULT_WORKERS)
-    queue = Queue.new
-    workers = [workers, pieces.size].min
-    pieces.each { |p| queue << p }
-    workers.times { queue << nil } # poison pills: one per worker
-
-    results = Array.new(workers) { {} }
-    threads = Array.new(workers) do |i|
-      Thread.new do
-        while (piece = queue.pop)
-          results[i][piece] = espeak_raw(piece, language, phone_sep:).strip
-        end
-      end
-    end
-    threads.each(&:join)
-
-    results.each_with_object({}) { |h, map| map.merge!(h) }
-  end
-
-  # utterance -> [punct, word, punct, word, ...]
+  # utterance -> [piece, punct, piece, punct, ...]. The whitespace around
+  # the whole utterance is dropped; the whitespace next to punctuation stays
+  # in the pieces, for #stitch.
   def split_punctuation(word)
-    word.split(PUNCT).reject(&:empty?)
+    word.strip.split(PUNCT).reject(&:empty?)
   end
 
   # Reassemble one utterance: punctuation back in place, separators applied.
@@ -193,10 +252,10 @@ module Phonemizer
       core = part.strip
       next word_sep if core.empty? # whitespace between two punctuation runs
 
+      raw = ipa_map.fetch(core) { raise Error, "internal: no transcription for #{core.inspect}" }
       lead  = part.match?(/\A\s/) ? word_sep : ''
       trail = part.match?(/\s\z/) ? word_sep : ''
-      lead + format_ipa(ipa_map[core] || '', phone_sep:, word_sep:,
-                                             strip_stress:, language_switch:) + trail
+      lead + format_ipa(raw, phone_sep:, word_sep:, strip_stress:, language_switch:) + trail
     end.join
   end
 
@@ -204,7 +263,7 @@ module Phonemizer
   #
   # Contiguous mode (phone_sep ""): words are separated by whitespace.
   # Separator mode: espeak-ng was called with a bare --sep, so phones are
-  # separated by one space and words by two or more (see #espeak_raw).
+  # separated by one space and words by two or more (see #transcribe_all).
   # Working on tokens rather than substituting characters keeps a removed
   # tag or stress mark from leaving an empty phone or a spurious boundary.
   # With strip_stress, the "-" espeak-ng emits as a liaison marker (e.g.
@@ -223,4 +282,58 @@ module Phonemizer
       end.join(word_sep)
     end
   end
+
+  # ---------------------------------------------------------------- input
+
+  # Text as UTF-8: nil and other objects through to_s; US-ASCII and binary
+  # strings, which say nothing of the characters beyond ASCII (files read
+  # under LANG=C, binary reads), are read as UTF-8 bytes; strings in another
+  # encoding are converted. Raises ArgumentError for bytes that are not
+  # UTF-8 and for a NUL byte, at which espeak-ng would stop reading.
+  def utf8(text)
+    text = text.to_s
+    text = case text.encoding
+           when Encoding::UTF_8 then text
+           when Encoding::US_ASCII, Encoding::BINARY then String.new(text, encoding: Encoding::UTF_8)
+           else text.encode(Encoding::UTF_8)
+           end
+    raise ArgumentError, "text is not valid UTF-8: #{text.b.inspect[0, 60]}" unless text.valid_encoding?
+    raise ArgumentError, "text contains a NUL byte: #{text.inspect[0, 60]}" if text.include?("\0")
+
+    text
+  rescue EncodingError => e
+    raise ArgumentError, "text cannot be converted to UTF-8 (#{e.message})"
+  end
+
+  # The espeak-ng voice name: a String or a Symbol, never empty (espeak-ng
+  # would silently use its default voice).
+  def voice(language)
+    name = language.to_s
+    return name unless name.strip.empty?
+
+    raise ArgumentError, "language must name an espeak-ng voice, got #{language.inspect}"
+  end
+
+  def validate_language_switch!(language_switch)
+    return if LANGUAGE_SWITCH_MODES.include?(language_switch)
+
+    raise ArgumentError,
+          "language_switch must be :remove or :keep, got #{language_switch.inspect}"
+  end
+
+  def check_workers!(workers)
+    return if workers.is_a?(Integer) && workers.positive?
+
+    raise ArgumentError, "workers must be a positive Integer (got #{workers.inspect})"
+  end
+
+  # Internals: callable from inside the module, not part of the public API.
+  # The public constants are VERSION, Error, DEFAULT_LANGUAGE, DEFAULT_WORKERS
+  # and MAX_CACHE_SIZE, as in phonemizer_ffi.
+  private_class_method :phonemize_batch, :transcribe_pieces, :transcribe_all, :wait_for,
+                       :espeak, :split_punctuation, :stitch, :format_ipa, :utf8, :voice,
+                       :validate_language_switch!, :check_workers!
+  private_constant :LANG_SWITCH, :PUNCT, :LANGUAGE_SWITCH_MODES, :SEP_CHAR, :IPA_CACHE, :CACHE_LOCK
 end
+
+require_relative 'phonemizer/cli'

@@ -1,17 +1,27 @@
 PATH
   remote: .
   specs:
-    phonemizer (0.5.2)
+    phonemizer (1.0.0)
 
 GEM
   remote: https://rubygems.org/
   specs:
+    ast (2.4.3)
     diff-lcs (1.6.2)
     erb (6.0.7)
+    json (3.2.0)
     kramdown (2.5.2)
       rexml (>= 3.4.4)
+    language_server-protocol (3.17.0.6)
+    lint_roller (1.1.0)
     logger (1.7.0)
+    parallel (2.3.0)
+    parser (3.3.14.0)
+      ast (~> 2.4.1)
+      racc
     prism (2.1.0-x86_64-linux-gnu)
+    racc (1.8.1)
+    rainbow (3.1.1)
     rake (13.4.2)
     rbs (4.2.0)
       logger
@@ -22,6 +32,7 @@ GEM
       prism (>= 1.6.0)
       rbs (>= 4.0.0)
       tsort
+    regexp_parser (2.13.4)
     rexml (3.4.4)
     rspec (3.13.2)
       rspec-core (~> 3.13.0)
@@ -36,7 +47,27 @@ GEM
       diff-lcs (>= 1.2.0, < 2.0)
       rspec-support (~> 3.13.0)
     rspec-support (3.13.8)
+    rubocop (1.93.0)
+      json (>= 2.3)
+      language_server-protocol (~> 3.17.0.2)
+      lint_roller (~> 1.1.0)
+      parallel (>= 1.10)
+      parser (>= 3.3.0.2)
+      rainbow (>= 2.2.2, < 4.0)
+      regexp_parser (>= 2.11.3, < 3.0)
+      rubocop-ast (>= 1.54.0, < 2.0)
+      ruby-progressbar (~> 1.7)
+      unicode-display_width (>= 2.4.0, < 4.0)
+    rubocop-ast (1.54.0)
+      ast (~> 2.4)
+      parser (>= 3.3.7.2)
+      prism (>= 1.7)
+      racc
+    ruby-progressbar (1.13.0)
     tsort (0.2.0)
+    unicode-display_width (3.3.0)
+      unicode-emoji (~> 4.3)
+    unicode-emoji (4.3.0)
     yard (0.9.45)
 
 PLATFORMS
@@ -48,25 +79,41 @@ DEPENDENCIES
   rake
   rdoc
   rspec (~> 3.13)
+  rubocop (~> 1.93)
   yard
 
 CHECKSUMS
+  ast (2.4.3)
+  bundler (4.1.0) sha256=d7b7a797b988e544a0677a9c6ed78146f2f63d05ae1af8bc7d9426cf88b46377
   diff-lcs (1.6.2) sha256=9ae0d2cba7d4df3075fe8cd8602a8604993efc0dfa934cff568969efb1909962
   erb (6.0.7)
+  json (3.2.0)
   kramdown (2.5.2)
+  language_server-protocol (3.17.0.6)
+  lint_roller (1.1.0)
   logger (1.7.0)
-  phonemizer (0.5.2)
+  parallel (2.3.0)
+  parser (3.3.14.0)
+  phonemizer (1.0.0)
   prism (2.1.0-x86_64-linux-gnu)
+  racc (1.8.1)
+  rainbow (3.1.1)
   rake (13.4.2) sha256=cb825b2bd5f1f8e91ca37bddb4b9aaf345551b4731da62949be002fa89283701
   rbs (4.2.0)
   rdoc (8.1.0)
+  regexp_parser (2.13.4)
   rexml (3.4.4)
   rspec (3.13.2) sha256=206284a08ad798e61f86d7ca3e376718d52c0bc944626b2349266f239f820587
   rspec-core (3.13.7) sha256=c64ff16d9788119805cbc6a3f4b6d87cc22417c2d25976a3330de136896b5469
   rspec-expectations (3.13.6) sha256=bf538ca6d367ff5b0d85a87fdb5c0c6038f2cd1308a0eeba07476caa02d22f35
   rspec-mocks (3.13.9) sha256=ea5c7ff3054a6098ca6039aacef80aec69d5a8a3ef80be8fc88337359b672a30
   rspec-support (3.13.8) sha256=e4160030309b7e3e9d9863dfe720a35dfcc577162f5402cd68fc8c5258a0ffd6
+  rubocop (1.93.0)
+  rubocop-ast (1.54.0)
+  ruby-progressbar (1.13.0)
   tsort (0.2.0)
+  unicode-display_width (3.3.0)
+  unicode-emoji (4.3.0)
   yard (0.9.45)
 
 BUNDLED WITH

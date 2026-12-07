@@ -1,28 +1,25 @@
 AllCops:
-  TargetRubyVersion: 3.1
+  TargetRubyVersion: 3.3
   NewCops: disable
+  SuggestExtensions: false
 
 Style/StringLiterals:
   EnforcedStyle: single_quotes
 
-# Choix documentés pour ce codebase (prosodie française, moteur de règles) :
-Style/FormatStringToken:
-  EnforcedStyle: template # format('%3d  %s', ...) positionnels au CLI
-
-Naming/AsciiIdentifiers:
-  Enabled: false # « h aspiré » : H_ASPIRÉ, h_aspiré? (terme technique français)
-
-Naming/MethodParameterName:
-  AllowedNames: [a, ch, i, n] # index / lettre / nombre : params courts idiomatiques
-
-Style/OptionalBooleanParameter:
-  Enabled: false # API volontaire : dierese: false/true/:auto, drapeau interne big:
-
+# Specs are long describe blocks by nature.
 Metrics/BlockLength:
   Exclude: ['spec/**/*']
-  Max: 130
+
+# The library is one module (the executable's code apart, in
+# lib/phonemizer/cli.rb). These limits sit just above its current state:
+# the module holds the API, the pipeline, the cache and the input checks;
+# phonemize_batch and format_ipa are its largest methods, and phonemize
+# takes a word list and six keyword options.
+Metrics/ModuleLength:
+  Max: 170
 Metrics/MethodLength:
   Max: 20
+  AllowedMethods: [cli_parser] # the executable's options: one declarative block, an entry per option
 Metrics/AbcSize:
   Max: 35
 Metrics/CyclomaticComplexity:
@@ -31,5 +28,3 @@ Metrics/PerceivedComplexity:
   Max: 12
 Metrics/ParameterLists:
   Max: 8
-Metrics/ModuleLength:
-  Max: 120

@@ -1,5 +1,9 @@
 # frozen_string_literal: true
 
+require 'open3'
+require 'rbconfig'
+require 'tempfile'
+
 RSpec.describe 'Phonemizer integration', skip: !espeak_available? &&
                                                'espeak-ng not installed on PATH' do
   describe '.espeak_raw' do
@@ -13,6 +17,12 @@ RSpec.describe 'Phonemizer integration', skip: !espeak_available? &&
       expect do
         Phonemizer.espeak_raw('test', 'xx-xx')
       end.to raise_error(/espeak-ng failed/)
+    end
+
+    it 'passes a single-byte phone_sep through like the CLI --sep' do
+      cli, _err, _st = Open3.capture3('espeak-ng', '-q', '--ipa', '-v', 'fr-fr',
+                                      '--sep=-', '--stdin', stdin_data: "les amis\n")
+      expect(Phonemizer.espeak_raw('les amis', 'fr-fr', phone_sep: '-')).to eq(cli.strip)
     end
   end
 
@@ -94,27 +104,156 @@ RSpec.describe 'Phonemizer integration', skip: !espeak_available? &&
       expect(result).not_to include('ˈ')
       expect(result).not_to include('ˌ')
     end
+
+    it 'gives the same result outside a UTF-8 locale (LANG=C)' do
+      # ASCII only: under LANG=C the script itself is read as US-ASCII
+      script = 'require "phonemizer"; coeur = "c" + [0x153].pack("U") + "ur"; ' \
+               'puts Encoding.default_external, Phonemizer.phonemize(["chat", coeur], language: "fr-fr")'
+      out, err, st = Open3.capture3({ 'LC_ALL' => 'C', 'LANG' => 'C' }, RbConfig.ruby,
+                                    '-I', File.expand_path('../lib', __dir__), '-e', script)
+      expect(st).to be_success, err
+      expect(String.new(out, encoding: Encoding::UTF_8).lines(chomp: true))
+        .to eq(['US-ASCII', *Phonemizer.phonemize(%w[chat cœur], language: 'fr-fr')])
+    end
+  end
+
+  describe 'thread safety' do
+    # The cache is guarded by CACHE_LOCK and espeak-ng runs in separate
+    # processes: concurrent phonemize calls must return exactly the
+    # single-threaded results (the same check as phonemizer_ffi's).
+    it 'matches single-threaded output across 4 threads x 4 languages' do
+      words = ['manger', 'tableau', 'les amis', "aujourd'hui",
+               'Bonjour, comment ça va ?']
+      languages = %w[fr-fr en-us de es]
+
+      expected = languages.to_h { |lang| [lang, Phonemizer.phonemize(words, language: lang)] }
+
+      # Force the threaded pass to call espeak-ng instead of hitting the
+      # cache filled by the baseline above.
+      Phonemizer.clear_cache
+
+      results = Array.new(4) { {} }
+      threads = Array.new(4) do |t|
+        Thread.new do
+          # Rotate the language order per thread so the calls interleave.
+          languages.rotate(t).each do |lang|
+            results[t][lang] = Phonemizer.phonemize(words, language: lang)
+          end
+        end
+      end
+      threads.each(&:value) # re-raises any exception from a thread
+
+      results.each do |thread_result|
+        expect(thread_result).to eq(expected)
+      end
+    end
   end
 
   describe 'bin/phonemize' do
     let(:bin) { File.expand_path('../bin/phonemize', __dir__) }
-    let(:lib) { File.expand_path('../lib', __dir__) }
+
+    def run(*args, **opts)
+      env = opts.delete(:env) || {}
+      Open3.capture3(env, RbConfig.ruby, bin, *args, **opts)
+    end
+
+    def with_file(content)
+      Tempfile.create(%w[words .txt]) do |f|
+        f.binmode
+        f.write(content)
+        f.flush
+        yield f.path
+      end
+    end
 
     it 'starts with a shebang so it runs directly' do
       expect(File.readlines(bin).first).to start_with('#!')
     end
 
+    it 'phonemizes a text argument' do
+      out, _err, st = run('-l', 'fr-fr', 'les amis')
+      expect(st).to be_success
+      expect(out.strip).to eq('lez ami')
+    end
+
     it 'reads lines from stdin when given no argument' do
-      out, status = Open3.capture2('ruby', "-I#{lib}", bin, '-l', 'fr-fr',
-                                   stdin_data: "les\namis\n")
-      expect(status).to be_success
-      expect(out.lines.size).to eq(2)
+      out, _err, st = run('-l', 'fr-fr', stdin_data: "manger\ntableau\n")
+      expect(st).to be_success
+      expect(out.lines.map(&:strip)).to eq(%w[mɑ̃ʒe tablo])
+    end
+
+    it 'phonemizes a file line by line' do
+      with_file("manger\ntableau\n") do |path|
+        out, _err, _st = run('-l', 'fr-fr', path)
+        expect(out.lines.map(&:strip)).to eq(%w[mɑ̃ʒe tablo])
+      end
+    end
+
+    it 'phonemizes a file given with --file, skipping blank lines' do
+      with_file("manger\n   \n tableau \n") do |path|
+        out, _err, _st = run('-l', 'fr-fr', '--file', path)
+        expect(out.lines.map(&:strip)).to eq(%w[mɑ̃ʒe tablo])
+      end
+    end
+
+    it 'treats a directory argument as text, not as a file' do
+      # "spec" is a directory in the project root, used as cwd here.
+      out, _err, st = run('-l', 'en-us', 'spec', chdir: File.expand_path('..', __dir__))
+      expect(st).to be_success
+      expect(out.strip).not_to be_empty
+    end
+
+    it 'prints --version' do
+      out, _err, st = run('--version')
+      expect(st).to be_success
+      expect(out.strip).to eq(Phonemizer::VERSION)
+    end
+
+    it 'reports an unknown voice on stderr with exit 1, no backtrace' do
+      _out, err, st = run('-l', 'xx-yy', 'hello')
+      expect(st.exitstatus).to eq(1)
+      expect(err).to include('espeak-ng failed')
+      expect(err).not_to include('.rb:')
+    end
+
+    it 'reports a missing --file on stderr with exit 1' do
+      _out, err, st = run('--file', '/nonexistent/words.txt')
+      expect(st.exitstatus).to eq(1)
+      expect(err).to include('No such file')
+    end
+
+    it 'reports an invalid option on stderr with exit 1' do
+      _out, err, st = run('--bogus')
+      expect(st.exitstatus).to eq(1)
+      expect(err).to include('invalid option')
     end
 
     it 'exits non-zero on -j 0' do
-      _, err, status = Open3.capture3('ruby', "-I#{lib}", bin, '-j', '0', 'hello')
+      _, err, status = run('-j', '0', 'hello')
       expect(status).not_to be_success
       expect(err).to include('workers')
+    end
+
+    it 'reports a line that is not UTF-8 by its number, no backtrace' do
+      with_file("chat\ncaf\xE9\n".b) do |path|
+        _out, err, st = run('-l', 'fr-fr', path)
+        expect(st.exitstatus).to eq(1)
+        expect(err).to include('line 2 is not valid UTF-8')
+        expect(err).not_to include('.rb:')
+      end
+    end
+
+    it 'reads files, stdin and arguments as UTF-8 outside a UTF-8 locale (LANG=C)' do
+      locale_c = { 'LC_ALL' => 'C', 'LANG' => 'C' }
+      expected = "kœʁ\n".b
+      with_file("cœur\n") do |path|
+        [run('-l', 'fr-fr', path, env: locale_c),
+         run('-l', 'fr-fr', env: locale_c, stdin_data: "cœur\n"),
+         run('-l', 'fr-fr', 'cœur', env: locale_c)].each do |out, err, st|
+          expect(st).to be_success, err
+          expect(out.b).to eq(expected)
+        end
+      end
     end
   end
 

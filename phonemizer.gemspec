@@ -14,7 +14,7 @@ Gem::Specification.new do |spec|
                        'word-to-IPA phonemization with caching and parallelism.'
   spec.homepage      = 'https://github.com/anantone/ruby-phonemizer'
   spec.license       = 'MIT'
-  spec.required_ruby_version = '>= 3.1'
+  spec.required_ruby_version = '>= 3.3'
 
   # Metadata read notably by rubydoc.info (which builds the docs with YARD
   # from the source repo) and by rubygems.org.
@@ -32,5 +32,6 @@ Gem::Specification.new do |spec|
   spec.add_development_dependency 'rake'
   spec.add_development_dependency 'rdoc'
   spec.add_development_dependency 'rspec', '~> 3.13'
+  spec.add_development_dependency 'rubocop', '~> 1.93'
   spec.add_development_dependency 'yard'
 end
