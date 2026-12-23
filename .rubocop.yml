@@ -16,7 +16,7 @@ Metrics/BlockLength:
 # phonemize_batch and format_ipa are its largest methods, and phonemize
 # takes a word list and six keyword options.
 Metrics/ModuleLength:
-  Max: 170
+  Max: 185
 Metrics/MethodLength:
   Max: 20
   AllowedMethods: [cli_parser] # the executable's options: one declarative block, an entry per option

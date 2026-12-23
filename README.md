@@ -64,6 +64,7 @@ Phonemizer.phonemize(
   word_sep:        " ",        # separator between words in one utterance
   strip_stress:    true,       # remove stress marks and liaison hyphens
   language_switch: :remove,    # :remove or :keep, for inline (fr)/(en) tags
+  hyphens:         :split,     # :split or :join, for compounds (see Hyphens)
   workers:         DEFAULT_WORKERS  # parallel espeak-ng calls (default: CPUs - 1)
 )
 ```
@@ -82,7 +83,7 @@ Phonemizer.phonemize("le célèbre Schwarzenegger", language: "fr-fr", language_
 # => "lə selɛbʁ (en)ʃwɔːzənɛɡə(fr)"
 ```
 
-Bad options raise `ArgumentError`: an empty or `nil` `language` (espeak-ng would silently use its default voice), a `language_switch` other than `:remove` or `:keep`, `workers` that is not a positive Integer. `nil` separators count as empty ones, and a Symbol language as its name.
+Bad options raise `ArgumentError`: an empty or `nil` `language` (espeak-ng would silently use its default voice), a `language_switch` other than `:remove` or `:keep`, a `hyphens` other than `:split` or `:join`, `workers` that is not a positive Integer. `nil` separators count as empty ones, and a Symbol language as its name.
 
 
 Text encoding
@@ -121,6 +122,7 @@ phonemize --help
 #     -w, --word-sep SEP            separator between words (default: space)
 #     -s, --[no-]strip-stress       strip stress marks and liaison hyphens (default: yes)
 #     -k, --keep-language-switch    keep inline (en)/(fr) language tags (default: remove)
+#         --join-hyphens            read a compound as one word (default: its parts apart)
 #     -j, --workers N               parallel espeak-ng calls (default: CPUs - 1)
 #     -f, --file PATH               phonemize PATH line by line
 #     -v, --version                 show version
@@ -149,6 +151,24 @@ Apostrophes are kept inside the word on purpose, so elisions stay intact and lia
 Phonemizer.phonemize("aujourd'hui", language: "fr-fr")
 # => "oʒuʁdyi"
 ```
+
+The marks of a number are read with it: a decimal point or comma, `%` and `$` after a number, `$` before one. Elsewhere they are punctuation, like all other symbols (`=`, `&`, `#`…), a range (`1914-1918`) or a time (`10:30`). A list of numbers without spaces (`1,2,3`) is read as a decimal.
+
+```ruby
+Phonemizer.phonemize("3,14 (ou 12 %)", language: "fr-fr")
+# => "tʁwa viʁɡyl katɔʁz (u duz puʁsɑ̃)"
+```
+
+### Hyphens
+
+By default the parts of a compound are transcribed apart, and the hyphen is kept. With `hyphens: :join`, a hyphen between two letters stays in the word, which espeak-ng reads whole:
+
+```ruby
+Phonemizer.phonemize("peut-être", language: "fr-fr")                  # => "pø-ɛtʁ"
+Phonemizer.phonemize("peut-être", language: "fr-fr", hyphens: :join)  # => "pøtɛtʁ"
+```
+
+A hyphen after `s`, `x` or `z` and before a vowel or an `h` is always a cut, so that « arcs-en-ciel » gets no false liaison (`aʁkzɑ̃sjɛl`). The other side of it: « États-Unis » or « dix-huit » do not get theirs. Write a space instead of the hyphen where there is a liaison.
 
 
 Caching
@@ -185,6 +205,7 @@ Phonemize text to IPA. Returns a String for String input, Array for Array input.
 - `word_sep` — separator between words in multi-word input (default: `" "`)
 - `strip_stress` — remove stress marks ˈ ˌ and liaison hyphens (default: `true`)
 - `language_switch` — `:remove` or `:keep` for inline language tags (default: `:remove`)
+- `hyphens` — `:split` or `:join` for compounds, see [Hyphens](#hyphens) (default: `:split`)
 - `workers` — max parallel espeak-ng calls, a positive Integer (default: `Phonemizer::DEFAULT_WORKERS`, CPU count - 1, min 1)
 
 Raises `ArgumentError` for a bad option or text (see [Options](#options) and [Text encoding](#text-encoding)), `Phonemizer::Error` (a `RuntimeError`) when espeak-ng is missing or fails, for instance on an unknown voice.
@@ -242,6 +263,25 @@ bundle exec rake other_rubies # before a release: specs under the other installe
 ```
 
 The integration specs need espeak-ng on the PATH; without it they are skipped.
+
+
+Comparison with Python
+----------------------------------------------------------------
+
+`compare/compare.py` compares this gem with Python's [phonemizer](https://pypi.org/project/phonemizer/) 3.6.0, which calls espeak-ng too (`pip install phonemizer`):
+
+```bash
+python3 compare/compare.py                                  # the sentences of compare/fr.txt and en.txt
+python3 compare/compare.py -l fr-fr novel.txt               # counts and the most frequent differences
+python3 compare/compare.py -l fr-fr novel.txt --save d.tsv  # also writes every difference to a file
+python3 compare/compare.py --gem phonemizer_ffi             # phonemizer_ffi, checked out next to this gem
+python3 compare/compare.py -l fr-fr novel.txt --join-hyphens  # with hyphens: :join
+```
+
+It makes two comparisons:
+
+- **With the same punctuation rule**, the text is cut where this gem cuts it. The two must then agree, and do on *Les Châtiments* (Victor Hugo, 51,850 words). Only `--stress` shows differences, on lone words such as `the`, which espeak-ng's CLI stresses and its library does not.
+- **With Python's own rule**, hyphens and symbols such as `=` or `&` go to espeak-ng, whereas this gem keeps them out of it. On the same book there are 501 differences, nearly all on hyphens, and 23 with `hyphens: :join`.
 
 
 Contributing

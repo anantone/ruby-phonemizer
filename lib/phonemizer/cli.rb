@@ -70,6 +70,8 @@ module Phonemizer
            'strip stress marks and liaison hyphens (default: yes)') { |v| options[:strip_stress] = v }
       o.on('-k', '--keep-language-switch',
            'keep inline (en)/(fr) language tags (default: remove)') { options[:language_switch] = :keep }
+      o.on('--join-hyphens',
+           'read a compound as one word (default: its parts apart)') { options[:hyphens] = :join }
       o.on('-j', '--workers N', Integer,
            "parallel espeak-ng calls (default: #{DEFAULT_WORKERS})") { |v| options[:workers] = v }
       o.on('-f', '--file PATH', 'phonemize PATH line by line', &on_file)

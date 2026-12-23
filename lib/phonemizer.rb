@@ -35,16 +35,37 @@ module Phonemizer
   # (en) / (fr) / (pt-br); the pattern covers any tag espeak may emit.
   LANG_SWITCH = /\((?:[a-z]{2,3}(?:-[a-z0-9]+)*)\)/
 
+  # Marks of a number, which espeak-ng reads with it: a decimal point or
+  # comma (3,14), % and $ after a number, spaced or not (12 %), $ before one
+  # ($5). Elsewhere they are punctuation. The other symbols (=, <, #…) always
+  # are: espeak-ng skips some of them without a word.
+  NUMBER_MARK = /(?<=\d)[.,](?=\d)|(?<=\d|\d[ \u00A0\u202F])[%$]|\$(?=\d)/
+
+  # Hyphens that stay in the word with hyphens: :join, those between two
+  # letters (peut-être -> pøtɛtʁ). Except after s, x or z before a vowel or an
+  # h: espeak-ng would make a liaison there, wrong after a noun (arcs-en-ciel
+  # -> aʁkzɑ̃sjɛl). The scansion gem relies on it: it leaves a hyphen there to
+  # mean "no liaison", and writes a space where there is one (États Unis).
+  WORD_HYPHEN = /(?<=[\p{L}\p{M}])-(?=\p{L})(?!(?<=[sxzSXZ]-)(?i:[aeiouyhàâäéèêëîïôöùûüœæ]))/
+
   # Characters espeak would try to pronounce; we split them out instead.
   # Apostrophes are EXCLUDED on purpose: they must stay inside the word
   # they elide (aujourd'hui, l'instar). Splitting on them transcribes the
   # halves separately and drops liaison consonants (oʒuʁdɥi -> oʒuʁ + yi).
-  PUNCT = /([[:punct:]&&[^'’‘]]+)/
+  # Marks of a number (NUMBER_MARK) stay with it too.
+  MARK = /[[:punct:]&&[^'’‘]]/
+  PUNCT = /((?:(?!#{NUMBER_MARK})#{MARK})+)/
+  PUNCT_JOIN = /((?:(?!#{NUMBER_MARK}|#{WORD_HYPHEN})#{MARK})+)/
+
+  # A part cut out by PUNCT, as opposed to a piece that keeps a mark (3,14).
+  ONLY_PUNCT = /\A#{MARK}+\z/
+
+  HYPHEN_MODES = %i[split join].freeze
 
   LANGUAGE_SWITCH_MODES = %i[remove keep].freeze
 
-  # Separator asked of espeak-ng by #espeak_raw for a phone_sep longer than
-  # one byte, then substituted: it never occurs in IPA output.
+  # Separator asked of espeak-ng between phones, then substituted: it never
+  # occurs in IPA output. (#espeak_raw passes a one-byte phone_sep as is.)
   SEP_CHAR = "\x01"
 
   # Raised when espeak-ng is missing or fails. Subclasses RuntimeError so
@@ -79,18 +100,21 @@ module Phonemizer
   #   word_sep:        joins multiword utterances,  default " "
   #   strip_stress:    remove ˈ ˌ from output,     default true
   #   language_switch: :remove (default) or :keep
+  #   hyphens:         :split (default) transcribes the parts of a compound
+  #                    apart, :join as one word (see WORD_HYPHEN)
   #   workers:         espeak-ng calls in flight, default DEFAULT_WORKERS
   #
-  # Raises ArgumentError for an empty language, an unknown language_switch,
-  # workers that are not a positive Integer, text that is not UTF-8 or holds
+  # Raises ArgumentError for an empty language, an unknown language_switch
+  # or hyphens, workers that are not a positive Integer, text that is not UTF-8 or holds
   # a NUL byte; Phonemizer::Error when espeak-ng fails (e.g. unknown voice).
   def phonemize(words, language: DEFAULT_LANGUAGE, phone_sep: '',
                 word_sep: ' ', strip_stress: true, language_switch: :remove,
-                workers: DEFAULT_WORKERS)
+                hyphens: :split, workers: DEFAULT_WORKERS)
     validate_language_switch!(language_switch)
+    validate_hyphens!(hyphens)
     check_workers!(workers)
     options = { language: voice(language), phone_sep: phone_sep.to_s, word_sep: word_sep.to_s,
-                strip_stress:, language_switch:, workers: }
+                strip_stress:, language_switch:, hyphens:, workers: }
 
     if words.is_a?(Array)
       phonemize_batch(words, **options)
@@ -139,12 +163,12 @@ module Phonemizer
   # espeak-ng processes in parallel), then stitch each word back together
   # from a batch-local piece -> IPA map.
   def phonemize_batch(words, language:, phone_sep:, word_sep:,
-                      strip_stress:, language_switch:, workers:)
+                      strip_stress:, language_switch:, hyphens:, workers:)
     words = words.map { |w| utf8(w) }
-    chunks_by_word = words.uniq.to_h { |w| [w, split_punctuation(w)] }
+    chunks_by_word = words.uniq.to_h { |w| [w, split_punctuation(w, hyphens)] }
     # Pieces are sent stripped: the whitespace around a piece (e.g. the
     # space in "hello, world") is restored as word_sep by #stitch.
-    pieces = chunks_by_word.values.flatten.grep_v(PUNCT).map(&:strip).reject(&:empty?).uniq
+    pieces = chunks_by_word.values.flatten.grep_v(ONLY_PUNCT).map(&:strip).reject(&:empty?).uniq
     ipa_map = transcribe_pieces(pieces, language, !phone_sep.empty?, workers:)
 
     words.map do |w|
@@ -177,16 +201,15 @@ module Phonemizer
   end
 
   # One espeak-ng call per piece (per-line isolation), drained by up to
-  # +workers+ threads. In separator mode espeak-ng gets a bare --sep: phones
-  # come back separated by single spaces and words by double spaces (see
-  # #format_ipa). After a failed call the other threads stop at their
+  # +workers+ threads. In separator mode espeak-ng separates phones with
+  # SEP_CHAR and words with a space (see #format_ipa). After a failed call the other threads stop at their
   # current piece, and the first error is raised once all have ended,
   # without a thread printing it on the way.
   def transcribe_all(pieces, language, separated, workers:)
     queue = Queue.new
     pieces.each { |p| queue << p }
     queue.close
-    flags = separated ? ['--sep'] : []
+    flags = separated ? ["--sep=#{SEP_CHAR}"] : []
 
     results = Array.new([workers, pieces.size].min) { {} }
     threads = results.map do |result|
@@ -237,8 +260,9 @@ module Phonemizer
   # utterance -> [piece, punct, piece, punct, ...]. The whitespace around
   # the whole utterance is dropped; the whitespace next to punctuation stays
   # in the pieces, for #stitch.
-  def split_punctuation(word)
-    word.strip.split(PUNCT).reject(&:empty?)
+  # hyphens: :join keeps those of WORD_HYPHEN in the pieces.
+  def split_punctuation(word, hyphens = :split)
+    word.strip.split(hyphens == :join ? PUNCT_JOIN : PUNCT).reject(&:empty?)
   end
 
   # Reassemble one utterance: punctuation back in place, separators applied.
@@ -247,7 +271,7 @@ module Phonemizer
   def stitch(parts, ipa_map, phone_sep:, word_sep:, strip_stress:,
              language_switch:)
     parts.map do |part|
-      next part if PUNCT.match?(part) # punctuation: verbatim
+      next part if ONLY_PUNCT.match?(part) # punctuation: verbatim
 
       core = part.strip
       next word_sep if core.empty? # whitespace between two punctuation runs
@@ -262,8 +286,9 @@ module Phonemizer
   # Raw espeak-ng output for one piece -> final string.
   #
   # Contiguous mode (phone_sep ""): words are separated by whitespace.
-  # Separator mode: espeak-ng was called with a bare --sep, so phones are
-  # separated by one space and words by two or more (see #transcribe_all).
+  # Separator mode: phones are separated by SEP_CHAR and words by a space
+  # (see #transcribe_all). A bare --sep would not do: with spaces between
+  # phones, an empty phone (state-of-the-art) looks like the end of a word.
   # Working on tokens rather than substituting characters keeps a removed
   # tag or stress mark from leaving an empty phone or a spurious boundary.
   # With strip_stress, the "-" espeak-ng emits as a liaison marker (e.g.
@@ -276,8 +301,8 @@ module Phonemizer
     if phone_sep.empty?
       raw.split.map(&clean).reject(&:empty?).join(word_sep)
     else
-      raw.strip.split(/\s{2,}|\n/).filter_map do |word|
-        phones = word.split.map(&clean).reject(&:empty?)
+      raw.split.filter_map do |word|
+        phones = word.split(SEP_CHAR).map(&clean).reject(&:empty?)
         phones.join(phone_sep) unless phones.empty?
       end.join(word_sep)
     end
@@ -314,6 +339,12 @@ module Phonemizer
     raise ArgumentError, "language must name an espeak-ng voice, got #{language.inspect}"
   end
 
+  def validate_hyphens!(hyphens)
+    return if HYPHEN_MODES.include?(hyphens)
+
+    raise ArgumentError, "hyphens must be :split or :join, got #{hyphens.inspect}"
+  end
+
   def validate_language_switch!(language_switch)
     return if LANGUAGE_SWITCH_MODES.include?(language_switch)
 
@@ -332,8 +363,9 @@ module Phonemizer
   # and MAX_CACHE_SIZE, as in phonemizer_ffi.
   private_class_method :phonemize_batch, :transcribe_pieces, :transcribe_all, :wait_for,
                        :espeak, :split_punctuation, :stitch, :format_ipa, :utf8, :voice,
-                       :validate_language_switch!, :check_workers!
-  private_constant :LANG_SWITCH, :PUNCT, :LANGUAGE_SWITCH_MODES, :SEP_CHAR, :IPA_CACHE, :CACHE_LOCK
+                       :validate_language_switch!, :validate_hyphens!, :check_workers!
+  private_constant :LANG_SWITCH, :NUMBER_MARK, :WORD_HYPHEN, :MARK, :PUNCT, :PUNCT_JOIN, :ONLY_PUNCT,
+                   :HYPHEN_MODES, :LANGUAGE_SWITCH_MODES, :SEP_CHAR, :IPA_CACHE, :CACHE_LOCK
 end
 
 require_relative 'phonemizer/cli'

@@ -60,6 +60,34 @@ RSpec.describe Phonemizer do
     it 'drops the whitespace around the utterance, not the whitespace next to punctuation' do
       expect(described_class.send(:split_punctuation, '  bonjour, comment ')).to eq(['bonjour', ',', ' comment'])
     end
+
+    it 'keeps a decimal mark, % and $ with their number' do
+      ['3,14', '1,234.56', '12 %', "12\u00A0%", '12%', '$5.50', '5 $'].each do |text|
+        expect(described_class.send(:split_punctuation, text)).to eq([text])
+      end
+      expect(described_class.send(:split_punctuation, '(12 %).')).to eq(['(', '12 %', ').'])
+    end
+
+    it 'cuts at these marks elsewhere, and at the other symbols' do
+      expect(described_class.send(:split_punctuation, '12, 13.')).to eq(['12', ',', ' 13', '.'])
+      expect(described_class.send(:split_punctuation, 'le % de')).to eq(['le ', '%', ' de'])
+      expect(described_class.send(:split_punctuation, '1914-1918')).to eq(%w[1914 - 1918])
+      expect(described_class.send(:split_punctuation, '2+2=4')).to eq(%w[2 + 2 = 4])
+    end
+
+    it 'cuts at hyphens, or keeps those between two letters with :join' do
+      expect(described_class.send(:split_punctuation, 'peut-être')).to eq(%w[peut - être])
+      expect(described_class.send(:split_punctuation, 'peut-être', :join)).to eq(['peut-être'])
+      expect(described_class.send(:split_punctuation, '1914-1918 - a--b', :join))
+        .to eq(['1914', '-', '1918 ', '-', ' a', '--', 'b'])
+    end
+
+    it 'still cuts with :join after s, x or z before a vowel or an h (no liaison: arcs-en-ciel)' do
+      expect(described_class.send(:split_punctuation, 'arcs-en-ciel', :join)).to eq(%w[arcs - en-ciel])
+      expect(described_class.send(:split_punctuation, 'PORCS-ÉPICS', :join)).to eq(%w[PORCS - ÉPICS])
+      expect(described_class.send(:split_punctuation, 'gentils-hommes', :join)).to eq(%w[gentils - hommes])
+      expect(described_class.send(:split_punctuation, 'as-tu', :join)).to eq(['as-tu'])
+    end
   end
 
   describe '.stitch' do
@@ -126,26 +154,26 @@ RSpec.describe Phonemizer do
     end
 
     it 'strips the liaison hyphen in separator mode and keeps a user "-" separator' do
-      # bare --sep output: phones split by one space, words by two
-      m = { 'les amis' => 'l e- z  a m ˈi' }
+      # \x01 between phones, a space between words
+      m = { 'les amis' => "l\x01e-\x01z a\x01m\x01ˈi" }
       result = stitch(['les amis'], m, phone_sep: '-', word_sep: ' ', strip_stress: true, language_switch: :remove)
       expect(result).to eq('l-e-z a-m-i')
     end
 
     it 'drops a removed language tag without leaving empty phones (separator mode)' do
-      m = { 'le wifi' => 'l ə-  (en) w ˈaɪ f aɪ (fr)' }
+      m = { 'le wifi' => "l\x01ə- (en)\x01w\x01ˈaɪ\x01f\x01aɪ\x01(fr)" }
       result = stitch(['le wifi'], m, phone_sep: '|', word_sep: ' ', strip_stress: true, language_switch: :remove)
       expect(result).to eq('l|ə w|aɪ|f|aɪ')
     end
 
     it 'supports multi-character phone separators' do
-      m = { 'ami' => 'a m ˈi' }
+      m = { 'ami' => "a\x01m\x01ˈi" }
       result = stitch(['ami'], m, phone_sep: ' . ', word_sep: ' ', strip_stress: true, language_switch: :remove)
       expect(result).to eq('a . m . i')
     end
 
-    it 'uses phone_sep for single spaces and word_sep for double spaces' do
-      m = { 'les amis' => 'l e  a m i' }
+    it 'maps the \x01 sentinel to phone_sep and a space to word_sep' do
+      m = { 'les amis' => "l\x01e a\x01m\x01i" }
       result = stitch(['les amis'], m, phone_sep: '-', word_sep: ' ', strip_stress: true, language_switch: :remove)
       expect(result).to eq('l-e a-m-i')
     end
@@ -177,6 +205,10 @@ RSpec.describe Phonemizer do
     it 'rejects an unknown language_switch' do
       expect { described_class.phonemize('manger', language_switch: :bogus) }
         .to raise_error(ArgumentError, /language_switch/)
+    end
+
+    it 'rejects an unknown hyphens mode' do
+      expect { described_class.phonemize('manger', hyphens: :bogus) }.to raise_error(ArgumentError, /hyphens/)
     end
 
     it 'rejects a nil or empty language instead of using espeak-ng’s default voice' do

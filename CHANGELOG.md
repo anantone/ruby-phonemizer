@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.1.0 - 2026-12-23
+
+- **The marks of a number are read with it**: a decimal point or comma, `%` and `$` after a number, `$` before one. `3,14` gives `tʁwa viʁɡyl katɔʁz` (was `tʁwa,katɔʁz`) and `12 %` gives `duz puʁsɑ̃` (was `duz %`). Elsewhere these marks stay punctuation, as do the other symbols, ranges and times.
+- **New option `hyphens:`** (`--join-hyphens` on the command line). `:split`, the default, transcribes the parts of a compound apart, as before; `:join` has espeak-ng read it whole: `pøtɛtʁ` for « peut-être » instead of `pø-ɛtʁ`. A hyphen after s, x or z and before a vowel or an h stays a cut, so that « arcs-en-ciel » gets no false liaison.
+- With `phone_sep`, phones are asked of espeak-ng with the `\x01` separator, as in phonemizer_ffi, instead of spaces: an empty phone (in `state-of-the-art` read whole) no longer cuts the word in two.
+- `compare/compare.py` compares the gem with Python's phonemizer.
+
 ## 1.0.0 - 2026-12-07
 
 Aligned on phonemizer_ffi, its in-process twin: same public API, same `espeak_raw`, same option checks, same executable (plus `-j`), bounded cache, thread-safe.

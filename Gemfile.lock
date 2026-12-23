@@ -1,7 +1,7 @@
 PATH
   remote: .
   specs:
-    phonemizer (1.0.0)
+    phonemizer (1.1.0)
 
 GEM
   remote: https://rubygems.org/
@@ -94,7 +94,7 @@ CHECKSUMS
   logger (1.7.0)
   parallel (2.3.0)
   parser (3.3.14.0)
-  phonemizer (1.0.0)
+  phonemizer (1.1.0)
   prism (2.1.0-x86_64-linux-gnu)
   racc (1.8.1)
   rainbow (3.1.1)
